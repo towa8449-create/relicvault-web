@@ -1022,9 +1022,12 @@ const LEVEL_LABEL = { M: "◎", S: "○", D: "△", X: "×", "-": "－" };
 const REVIEW_LABELS = { notweak: "弱くない", noalt: "代替なし", unknown: "分からない" };
 const REVIEW_DESC = {
   notweak: "点数は低いが、弱くない（売却候補から外す）",
-  noalt: "他にこれしかない（完全上位互換が来たら自動で解除）",
+  noalt: "唯一の供給源の遺物だけ。付けた時の唯一効果のどれかに代替が現れたら自動で解除",
   unknown: "強いのか分からない（自分で戻すまで外したまま）",
 };
+// 審査状態の保存形式：「notweak」「unknown」「noalt」、または「noalt:効果A|効果B」（付けた時点で唯一の供給源だった効果の一覧つき）
+const parseReview = (v) => { const c = String(v || "").split(":")[0]; return REVIEW_LABELS[c] ? c : ""; };
+const reviewBases = (v) => { const t = String(v || ""); const i = t.indexOf(":"); return i < 0 ? null : t.slice(i + 1).split("|").filter(Boolean); }; // null＝記録なし（旧データ）
 
 function buildRelics(raw) {
   return raw.map((row) => {
@@ -1051,7 +1054,7 @@ function buildRelics(raw) {
     // キャラ別の点数（10キャラ分）と、その最高点
     const scores = computeRelicScores(skills, meta.depth === "昏景");
     return {
-      id, name, note: note || "", fav: !!fav, sell: !!sell, review: REVIEW_LABELS[review] ? review : "",
+      id, name, note: note || "", fav: !!fav, sell: !!sell, review: parseReview(review), noaltBases: parseReview(review) === "noalt" ? reviewBases(review) : null,
       skills, ...meta, effectiveSlot, effectiveColor, searchBlob, effectBlob, memoBlob,
       scores, maxScore: Math.max(...scores),
     };
@@ -2167,7 +2170,7 @@ function normalizeImportedData(json) {
       o.note ?? "",
       !!o.fav,
       !!(o.sell ?? o.sell_flag),
-      REVIEW_LABELS[o.review] ? o.review : "", // 審査状態（無ければ未審査）
+      parseReview(o.review) ? o.review : "", // 審査状態（無ければ未審査）
     ]);
   }
   throw new Error("認識できないデータ形式です");
@@ -2187,7 +2190,7 @@ function toExportFormat(raw) {
     note: note || "",
     fav: !!fav,
     sell: !!sell,
-    review: REVIEW_LABELS[review] ? review : "", // notweak=弱くない / noalt=代替なし / unknown=分からない
+    review: parseReview(review) ? review : "", // notweak=弱くない / noalt=代替なし / unknown=分からない
   }));
   return {
     version: 1,
@@ -2267,7 +2270,7 @@ function RelicVaultInner() {
   // 審査状態は遺物データの行に持つ。ここでは id → 状態 の対応表を作って使う（未審査はキー無し）
   const reviewStatus = useMemo(() => {
     const m = {};
-    rawData.forEach((row) => { if (REVIEW_LABELS[row[11]]) m[row[7]] = row[11]; });
+    rawData.forEach((row) => { const c = parseReview(row[11]); if (c) m[row[7]] = c; });
     return m;
   }, [rawData]);
   const [importMsg, setImportMsg] = useState("");
@@ -2430,6 +2433,14 @@ function RelicVaultInner() {
   // OCR同期インポート：signatureで照合し、note/fav/sellを引き継ぐ形の同期
   const [showOcrSync, setShowOcrSync] = useState(false);
   const [ocrSyncResult, setOcrSyncResult] = useState(null); // syncOcrImportの結果（確認画面用）
+  const ocrSyncPanelRef = React.useRef(null); // 「新しいデータで更新する」パネルの位置（開いたときにここまでスクロールする）
+  useEffect(() => {
+    if (!showOcrSync && !ocrSyncResult) return;
+    const t = setTimeout(() => {
+      try { if (ocrSyncPanelRef.current) ocrSyncPanelRef.current.scrollIntoView({ behavior: "smooth", block: "nearest" }); } catch (e) {}
+    }, 50);
+    return () => clearTimeout(t);
+  }, [showOcrSync, ocrSyncResult]);
   const [ocrSyncAssignments, setOcrSyncAssignments] = useState({}); // {groupSig: {oldIndex: finalRowsIndex}}
   const [ocrSyncKeepVanished, setOcrSyncKeepVanished] = useState({}); // {vanishIndex: true} 消失予定だが残すと選んだもの
   const [ocrNoteConflictChoices, setOcrNoteConflictChoices] = useState({}); // {finalRowIndex: "old"|"new"} メモ食い違いの選択
@@ -2976,26 +2987,42 @@ function RelicVaultInner() {
     const s = dominanceMap.get(r.id);
     return !!s && s.some((x) => x.type === "full");
   }, [dominanceMap]);
-  // 「代替なし」の自動解除：完全上位互換の遺物が現れたら、代替なしを外して売却候補に戻す
-  // （完全上位互換の計算は売却フラグ付きの遺物を除いて行われるので、近々なくなる遺物は代替に数えない）
+  // 「代替なし」の自動解除：付けた時点で唯一の供給源だった効果のうち、1つでも唯一でなくなったら外して売却候補に戻す
+  // ・付けた時の唯一効果は、審査状態の文字列に「noalt:効果A|効果B」の形で記録する
+  // ・記録がない旧データは、今の唯一効果を記録として書き込む（唯一効果が1つもなければ、その場で解除）
+  // （唯一の供給源の判定は売却フラグ付きの遺物を除いて行われるので、近々なくなる遺物は代替に数えない）
   useEffect(() => {
     if (!loaded) return;
-    const released = RELICS.filter((r) => r.review === "noalt" && isCompleteDominated(r));
-    if (!released.length) return;
-    const ids = new Set(released.map((r) => r.id));
+    const updates = new Map(); // 遺物ID → 新しい審査状態
+    const released = [];
+    RELICS.forEach((r) => {
+      if (r.review !== "noalt") return;
+      const now = (protectionReasons.get(r.id) || []).map((x) => x.base);
+      const snap = r.noaltBases;
+      if (snap === null) {
+        if (now.length) updates.set(r.id, "noalt:" + now.join("|"));
+        else { updates.set(r.id, ""); released.push(r); }
+      } else if (!snap.length || snap.some((b) => !now.includes(b))) {
+        updates.set(r.id, "");
+        released.push(r);
+      }
+    });
+    if (!updates.size) return;
     setRawData((prev) => {
       const next = prev.map((row) => {
-        if (!ids.has(row[7])) return row;
+        if (!updates.has(row[7])) return row;
         const r = padRow(row);
-        r[11] = "";
+        r[11] = updates.get(row[7]);
         return r;
       });
       storage.set("relic-rawdata", JSON.stringify(next), false).catch(() => {});
       return next;
     });
-    const names = released.slice(0, 3).map((r) => r.name).join("、");
-    setAutoReleaseMsg(`代替（完全上位互換）が現れたため、「代替なし」を${released.length}件解除しました（${names}${released.length > 3 ? " ほか" : ""}）。売却候補に戻ります。`);
-  }, [RELICS, isCompleteDominated, loaded]);
+    if (released.length) {
+      const names = released.slice(0, 3).map((r) => r.name).join("、");
+      setAutoReleaseMsg(`唯一の供給源でなくなった（代替が現れた）ため、「代替なし」を${released.length}件解除しました（${names}${released.length > 3 ? " ほか" : ""}）。売却候補に戻ります。`);
+    }
+  }, [RELICS, protectionReasons, loaded]);
 
   // 点数の判定に使う値：キャラを選んでいればそのキャラの点数、選んでいなければ10キャラの最高点
   const scoreCharIndex = scoreChar ? RATING_CHARS.indexOf(scoreChar) : -1;
@@ -3461,7 +3488,7 @@ function foldGenericLayers(rows) {
       // フィルタは「何も選択されていない＝すべて表示」。ONにしたものだけに絞り込む
       if (slotFilter.size > 0 && !slotFilter.has(r.effectiveSlot > 3 ? 3 : r.effectiveSlot)) return false;
       if (colorFilter.size > 0 && !(colorFilter.has(r.effectiveColor) || (colorFilter.has("固有") && r.special))) return false;
-      if (depthFilter.size > 0 && (r.special || !depthFilter.has(r.depth))) return false; // 固有遺物には深度が無いので、深度を選んだら出さない
+      if (depthFilter.size > 0 && !depthFilter.has(r.depth)) return false; // 固有遺物は深度「景色」扱い（解析時に設定済み）なので、景色を選べば出て、昏景だけなら出ない
       if (favOnly && !r.fav) return false;
       if (sellOnly && !r.sell) return false;
       // 「重ね掛け不可」階層絞り込みは、他の売却候補と違い保留・note記載済みも含めて全部表示する
@@ -3521,7 +3548,7 @@ function foldGenericLayers(rows) {
   // RELICSには一切加えないため、審査・売却判定・重要度計算・ビルドの対象には一切ならない。
   const ghostSpecialCards = useMemo(() => {
     if (!colorFilter.has("固有")) return [];
-    if (depthFilter.size > 0) return []; // 固有遺物には深度が無いので、深度を選んだら未所持の参考カードも出さない
+    if (depthFilter.size > 0 && !depthFilter.has("景色")) return []; // 固有遺物は景色扱い。昏景だけを選んだ時は未所持の参考カードも出さない
     const ownedNames = new Set(RELICS.map((r) => r.name));
     const groupedNames = new Set(SPECIAL_ITEM_NAME_GROUPS.flat());
     const ghosts = [];
@@ -3589,22 +3616,7 @@ function foldGenericLayers(rows) {
               個人設定を読み込む
             </label>
           </div>
-          <div className="chalice-note">
-            「更新する」＝検出ツールなどの新しいデータを取り込み、今のメモ・お気に入り・売却フラグを引き継ぎます（普段はこちら）。「丸ごと入れ替える」＝ファイルの中身で今のデータを全部置き換えます（引き継ぎなし）。
-          </div>
-          <input
-            id="relic-import-input"
-            ref={fileInputRef}
-            type="file"
-            accept=".json,application/json,text/plain,text/json"
-            className="visually-hidden-file"
-            onChange={(e) => {
-              const f = e.target.files && e.target.files[0];
-              if (f) handleImportFile(f);
-              e.target.value = "";
-            }}
-          />
-
+          <div ref={ocrSyncPanelRef}>
           {showOcrSync && !ocrSyncResult && (
             <div className="paste-import-box">
               <div className="chalice-note" style={{ marginTop: 0 }}>
@@ -3664,7 +3676,7 @@ function foldGenericLayers(rows) {
                             旧候補{oi + 1}：
                             {old[9] ? "★お気に入り " : ""}
                             {old[10] ? "売却予定 " : ""}
-                            {REVIEW_LABELS[old[11]] ? REVIEW_LABELS[old[11]] + " " : ""}
+                            {parseReview(old[11]) ? REVIEW_LABELS[parseReview(old[11])] + " " : ""}
                             {old[8] ? `メモ「${old[8]}」` : ""}
                           </span>
                           <select
@@ -3748,6 +3760,22 @@ function foldGenericLayers(rows) {
               </div>
             </div>
           )}
+          </div>
+          <div className="chalice-note">
+            「更新する」＝検出ツールなどの新しいデータを取り込み、今のメモ・お気に入り・売却フラグを引き継ぎます（普段はこちら）。「丸ごと入れ替える」＝ファイルの中身で今のデータを全部置き換えます（引き継ぎなし）。
+          </div>
+          <input
+            id="relic-import-input"
+            ref={fileInputRef}
+            type="file"
+            accept=".json,application/json,text/plain,text/json"
+            className="visually-hidden-file"
+            onChange={(e) => {
+              const f = e.target.files && e.target.files[0];
+              if (f) handleImportFile(f);
+              e.target.value = "";
+            }}
+          />
 
           <div className="data-group-title">② 書き出す</div>
           <div className="data-panel-row">
@@ -4625,8 +4653,8 @@ function foldGenericLayers(rows) {
                       <div className="review-reason-box">
                         <div className="review-reason-title">売却候補から外す理由</div>
                         <div className="review-reason-row">
-                          {["notweak", "noalt", "unknown"].map((code) => (
-                            <button key={code} className={`card-edit-btn review-reason-btn ${reviewStatus[r.id] === code ? "active" : ""}`} onClick={() => setRelicReviewStatus(r.id, code)} title={REVIEW_DESC[code]}>
+                          {["notweak", "noalt", "unknown"].filter((code) => code !== "noalt" || protectionReasons.has(r.id) || reviewStatus[r.id] === "noalt").map((code) => (
+                            <button key={code} className={`card-edit-btn review-reason-btn ${reviewStatus[r.id] === code ? "active" : ""}`} onClick={() => setRelicReviewStatus(r.id, code === "noalt" ? "noalt:" + (protectionReasons.get(r.id) || []).map((x) => x.base).join("|") : code)} title={REVIEW_DESC[code]}>
                               {REVIEW_LABELS[code]}
                               <span className="review-reason-desc">{REVIEW_DESC[code]}</span>
                             </button>
