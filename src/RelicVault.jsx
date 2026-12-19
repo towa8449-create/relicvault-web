@@ -1436,6 +1436,25 @@ const PRAYER_NO_APTITUDE_CHARS = ["追跡者", "守護者", "鉄の目", "レデ
 function skillBaseName(s) {
   return s.numeric ? s.numeric.base : s.text;
 }
+// スキルのレベル(+N)。数値スキルでなければ0（同じ効果どうしを比べる時に、高いほうを優先するために使う）
+// 絞り込み：ルールに関係する効果（必須・有ったら嬉しい・重ね掛け）が、すべて他の遺物に同じかそれ以上のレベルで含まれ、
+// かつ戦技/魔術/祈祷/付加/探索の枠を余計に持たない遺物は、代わりになるので候補から外す（同じ内容の遺物は全部残す）
+function pruneDominatedRelics(list, relevantSet) {
+  const info = list.map((r) => {
+    const v = {};
+    r.skills.forEach((s) => { const b = skillBaseName(s); if (relevantSet.has(b)) { const l = s.numeric ? s.numeric.value : 0; if (!(b in v) || v[b] < l) v[b] = l; } });
+    return { r, v, cats: new Set(skillCategoriesOf(r)) };
+  });
+  const covers = (b, a) => { // bがaの代わりになるか
+    for (const k in a.v) { if (!(k in b.v) || b.v[k] < a.v[k]) return false; }
+    for (const c of b.cats) if (!a.cats.has(c)) return false;
+    return true;
+  };
+  return info.filter((a, i) => !info.some((b, j) => j !== i && covers(b, a) && !covers(a, b))).map((x) => x.r);
+}
+function skillLevelOf(s) {
+  return s && s.numeric ? s.numeric.value : 0;
+}
 function isMagicRelatedSkill(baseName) {
   if (weaponChangeCategory(baseName) === "魔術") return true;
   if (baseName === "魔術強化") return true;
@@ -1657,15 +1676,18 @@ function buildProposal(requirement, RELICS, importanceOverrides) {
   });
 
   const niceBaseList = nice.map((n) => n.skill);
+  const relevantSet = new Set([...musts.map((m) => m.skill), ...niceBaseList, ...(stackable ? [stackable.skill] : [])]);
   const startTime = Date.now();
-  let best = null; // { score, combos: [{assign, combo, entries}] }
+  let best = null; // { score, combos: [{assign, combo, entries}] }（最後に、お互いに勝つ所がある案だけを並べて作る）
+  const evals = []; // 試した完成形すべて：{assign, combo, entries, v(効果ごとのレベル), score}
+  let timedOut = false; // 時間切れで途中までの結果になったか
   let anyAssignmentFound = false;
   let totalCombosAll = 0;
   let overThreshold = false;
 
   for (const entries of entryVariants) {
     if (overThreshold) break;
-    if (Date.now() - startTime > BUILD_SEARCH_TIME_LIMIT_MS) break;
+    if (Date.now() - startTime > BUILD_SEARCH_TIME_LIMIT_MS) { timedOut = true; break; }
     const assignments = enumerateAssignments(entries, slots);
     if (assignments.length === 0) continue;
 
@@ -1675,7 +1697,7 @@ function buildProposal(requirement, RELICS, importanceOverrides) {
       let feasible = true;
       for (let i = 0; i < entries.length; i++) {
         const slot = slots[assign[i]];
-        const cands = usable.filter((r) => slotColorMatches(slot, r.effectiveColor) && r.depth === slot.depth && relicHasMustEntry(r, entries[i]));
+        const cands = pruneDominatedRelics(usable.filter((r) => slotColorMatches(slot, r.effectiveColor) && r.depth === slot.depth && relicHasMustEntry(r, entries[i])), relevantSet);
         if (cands.length === 0) { feasible = false; break; }
         candLists.push(cands);
       }
@@ -1689,7 +1711,7 @@ function buildProposal(requirement, RELICS, importanceOverrides) {
     if (perAssignmentCandidates.length > 0) anyAssignmentFound = true;
 
     for (const { assign, candLists } of perAssignmentCandidates) {
-      if (Date.now() - startTime > BUILD_SEARCH_TIME_LIMIT_MS) break;
+      if (Date.now() - startTime > BUILD_SEARCH_TIME_LIMIT_MS) { timedOut = true; break; }
       const idxs = new Array(candLists.length).fill(0);
       while (true) {
         const combo = idxs.map((ci, i) => candLists[i][ci]);
@@ -1714,35 +1736,28 @@ function buildProposal(requirement, RELICS, importanceOverrides) {
           // 必須を割り当てた後、残った枠を重ね掛け→有ったら嬉しいで最後まで充填し、完成形の最終スコアで比べる
           // （「まとめて枠を浮かせる」案の価値は、浮いた枠に何が入るかまで見ないと正しく測れないため）
           const { filled } = fillRemainingSlots(assign, combo, entries, stackable, nice, usable, slots);
-          const hitSet = new Set();
+          // 重ね掛けの枚数（必須の遺物が、おまけで持っている分も含める）
           let stackCount = 0;
-          let rankScore = 0;
           for (let i = 0; i < combo.length; i++) {
             const excludeNames = mustEntrySkillNames(entries[i]);
             for (const s of combo[i].skills) {
               const base = skillBaseName(s);
               if (excludeNames.includes(base)) continue;
               if (stackable && base === stackable.skill && (!stackable.depthHint || combo[i].depth === stackable.depthHint)) stackCount++;
-              const idx = niceBaseList.indexOf(base);
-              if (idx !== -1) { hitSet.add(idx); rankScore += (niceBaseList.length - idx); }
             }
           }
-          filled.forEach((f) => {
-            if (f.reason === "重ね掛け") { stackCount++; return; }
-            const m = f.reason.match(/^有ったら嬉しい#(\d+)$/);
-            if (m) { const idx = Number(m[1]) - 1; hitSet.add(idx); rankScore += (niceBaseList.length - idx); }
-          });
-          // スコアの優先順位：重ね掛けの枚数 → 有ったら嬉しいの該当数 → 順位加重
-          // （必須を満たした上で「重ね掛けの最大化」を主目的とするため、重ね掛け枚数を最優先で比較する）
-          const score = [stackCount, hitSet.size, rankScore];
-          const better = !best || score[0] > best.score[0] ||
-            (score[0] === best.score[0] && score[1] > best.score[1]) ||
-            (score[0] === best.score[0] && score[1] === best.score[1] && score[2] > best.score[2]);
-          if (!best || better) {
-            best = { score, combos: [{ assign, combo, entries }] };
-          } else if (score[0] === best.score[0] && score[1] === best.score[1] && score[2] === best.score[2]) {
-            best.combos.push({ assign, combo, entries });
-          }
+          filled.forEach((f) => { if (f.reason === "重ね掛け") stackCount++; });
+          // 有ったら嬉しいの各項目が、この完成形の中で到達した最高レベル(+N)（無いものは-1）。
+          // 必須の遺物も、重ね掛けの遺物も、有ったら嬉しいの遺物も、同じ基準で数える
+          const lv = {};
+          const allRelics = [...combo, ...filled.map((f) => f.relic)];
+          allRelics.forEach((r) => r.skills.forEach((sk) => {
+            const b = skillBaseName(sk);
+            if (niceBaseList.includes(b)) { const l = skillLevelOf(sk); if (!(b in lv) || lv[b] < l) lv[b] = l; }
+          }));
+          // 点数：重ね掛けの枚数 → 有ったら嬉しいを上位の項目から順に（同じ項目ではレベルが高い方）
+          const score = [stackCount, ...niceBaseList.map((k) => (k in lv ? lv[k] : -1))];
+          evals.push({ assign, combo, entries, filled, score });
         }
         // 次の組み合わせへ
         let carry = idxs.length - 1;
@@ -1756,8 +1771,42 @@ function buildProposal(requirement, RELICS, importanceOverrides) {
     }
   }
 
+  // 並べる案：先頭案（同点＝効果が同じで遺物だけが違う案を含む）と、別案。
+  // 別案＝先頭案の効果は全部残したまま、同じ効果のレベルが低く、そのかわり下位の効果が増える案
+  // 6個の遺物の顔ぶれが同じ案は1つにまとめる（初期変更の結果が違う案はまとめない）
+  if (evals.length > 0) {
+    const cmp = (p, q) => { for (let i = 0; i < p.score.length; i++) { if (p.score[i] !== q.score[i]) return q.score[i] - p.score[i]; } return 0; };
+    const seen = new Map();
+    evals.forEach((e) => {
+      const placed = [...e.combo.map((r, i) => ({ r, s: e.assign[i] })), ...e.filled.map((f) => ({ r: f.relic, s: f.slotIdx }))];
+      const win = {};
+      placed.forEach(({ r, s }) => skillCategoriesOf(r).forEach((cat) => { if (!(cat in win) || s < win[cat].s) win[cat] = { s, id: r.id }; }));
+      const key = placed.map((x) => x.r.id).sort().join("|") + "#" + Object.keys(win).sort().map((c) => `${c}:${win[c].id}`).join(",");
+      if (!seen.has(key)) seen.set(key, e);
+    });
+    const uniq = [...seen.values()].sort(cmp);
+    const top = uniq[0];
+    const tops = uniq.filter((e) => cmp(e, top) === 0);
+    const alts = [];
+    uniq.forEach((e) => {
+      if (e.score[0] !== top.score[0] || cmp(e, top) === 0) return;
+      let ok = true, low = -1, gain = -1;
+      for (let i = 1; i < top.score.length; i++) {
+        const t = top.score[i], x = e.score[i];
+        if (t >= 0 && x < 0) { ok = false; break; }
+        if (t >= 0 && x < t && low < 0) low = i;
+        if (t < 0 && x >= 0) gain = Math.max(gain, i);
+      }
+      if (ok && low >= 0 && gain > low) alts.push(e);
+    });
+    best = { score: top.score, combos: [...tops, ...alts].map((e) => ({ assign: e.assign, combo: e.combo, entries: e.entries })) };
+  }
+
   if (overThreshold) {
     return { ok: false, category: "閾値超過", reason: `試すべき組み合わせが多すぎるため計算しません。必須または有ったら嬉しいの数を絞ってください。` };
+  }
+  if (!best && timedOut) {
+    return { ok: false, category: "時間切れ", reason: "計算に時間がかかり、組み合わせが見つかる前に打ち切りました。必須または有ったら嬉しいの数を減らして、もう一度試してください。" };
   }
   if (!anyAssignmentFound) {
     return { ok: false, category: "A", reason: "必須スキル同士の色・深度が噛み合わず、同じ盃の中に同居できる組み合わせが見つかりません。" };
@@ -1766,7 +1815,7 @@ function buildProposal(requirement, RELICS, importanceOverrides) {
     return { ok: false, category: "A", reason: "必須スキル同士の色・深度、または戦技/魔術/祈祷/付加/探索の同一枠が噛み合わず、同じ盃の中に同居できる組み合わせが見つかりません。" };
   }
 
-  return { ok: true, slots, musts, stackable, nice, best, usable, needsTieBreak: best.combos.length > 1 };
+  return { ok: true, slots, musts, stackable, nice, best, usable, timedOut, needsTieBreak: best.combos.length > 1 };
 }
 
 // フェーズ2・3：必須で埋まらなかった残り枠に、重ね掛け枠→有ったら嬉しいの順で埋める
@@ -1868,12 +1917,15 @@ function fillRemainingSlots(assign, combo, musts, stackable, nice, usable, slots
       let picked = cands[0];
       if (cands.length > 1) {
         let bestScore = -1;
+        let bestLevel = -1;
         for (const c of cands) {
           let score = 0;
           for (let nj = ni + 1; nj < nice.length; nj++) {
             if (c.skills.some((s) => skillBaseName(s) === nice[nj].skill)) { score = nice.length - nj; break; }
           }
-          if (score > bestScore) { bestScore = score; picked = c; }
+          // 同じ点なら、この効果のレベル(+N)が高い遺物を選ぶ（デメリットが付いても価値は下げない）
+          const level = Math.max(0, ...c.skills.filter((s) => skillBaseName(s) === n.skill).map(skillLevelOf));
+          if (score > bestScore || (score === bestScore && level > bestLevel)) { bestScore = score; bestLevel = level; picked = c; }
         }
       }
       filled.push({ slotIdx, relic: picked, reason: `有ったら嬉しい#${ni + 1}` });
@@ -4138,6 +4190,15 @@ function foldGenericLayers(rows) {
                 編集
               </button>
             )}
+            {selectedRequirement && (
+              <button className="card-edit-btn" onClick={() => {
+                const copy = JSON.parse(JSON.stringify(selectedRequirement));
+                copy.id = null; copy.name = `${selectedRequirement.name}のコピー`; copy.tieLog = [];
+                setReqDraft(copy); setEditingReqId("new");
+              }}>
+                複製して編集
+              </button>
+            )}
             <button
               className="build-start-btn"
               disabled={!chaliceChar || !chaliceName || !selectedRequirement}
@@ -4214,8 +4275,11 @@ function foldGenericLayers(rows) {
                 </div>
                 {proposalResult && proposalResult.result.ok && (
                   <div className="chalice-note">
+                    {proposalResult.result.timedOut && (
+                      <div style={{ color: "#C08A7D", marginBottom: 4 }}>⚠ 計算に時間がかかったため、途中までの結果です。もっと良い組み合わせが残っている可能性があります。必須や有ったら嬉しいを減らすと、最後まで計算できます。</div>
+                    )}
                     {proposalResult.result.best.combos.length > 1 && (
-                      <>同じ良さの組み合わせが{proposalResult.result.best.combos.length}件あります。候補 {tieChoiceIndex + 1} / {proposalResult.result.best.combos.length}</>
+                      <>候補が{proposalResult.result.best.combos.length}件あります（1件目が先頭案。続くのは、同じ効果で遺物が違う案と、レベルは低いが下位の効果が付く別案です）。候補 {tieChoiceIndex + 1} / {proposalResult.result.best.combos.length}</>
                     )}
                     <div className="card-edit-row" style={{ marginTop: 4 }}>
                       {tieChoiceIndex > 0 && (
@@ -4781,6 +4845,20 @@ function DepthAwareSkillAdder({ MASTER_EFFECT_OPTIONS, onAdd, label, eligibleFil
   );
 }
 
+// ルール編集の一覧の1行：左に上下（常に同じ位置に表示、端は薄く表示して押しても何も起きない）、中央に名前（長ければ折り返す）、右に削除
+function RuleListRow({ label, onUp, onDown, onDelete, showMove }) {
+  const moveBtn = (text, fn, aria) => (
+    <button className="card-edit-btn" aria-label={aria} style={{ minWidth: 40, minHeight: 40, padding: 0, opacity: fn ? 1 : 0.3 }} onClick={fn || undefined}>{text}</button>
+  );
+  return (
+    <div className="ocr-sync-old-row" style={{ display: "grid", gridTemplateColumns: showMove ? "auto minmax(0, 1fr) auto" : "minmax(0, 1fr) auto", gap: 8, alignItems: "center" }}>
+      {showMove && <span style={{ display: "flex", gap: 6 }}>{moveBtn("↑", onUp, "上へ")}{moveBtn("↓", onDown, "下へ")}</span>}
+      <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>{label}</span>
+      <button className="card-edit-btn danger" style={{ minHeight: 40 }} onClick={onDelete}>削除</button>
+    </div>
+  );
+}
+
 // ビルド提案のルール編集フォーム（一覧・提案実行は「盃からビルドを組む」側の行に統合済み）
 function RuleEditorInline({
   reqDraft, setReqDraft, buildRequirements, setBuildRequirementsPersist, setEditingReqId,
@@ -4834,20 +4912,16 @@ function RuleEditorInline({
 
       <div className="review-panel-title" style={{ marginTop: 10 }}>必須（重ね掛け不可、複数選べます）</div>
       {reqDraft.musts.map((m, i) => (
-        <div key={i} className="ocr-sync-old-row">
-          <span>{m.skill}{m.depthHint ? `（${m.depthHint}）` : ""}</span>
-          <button className="card-edit-btn danger" onClick={() => setReqDraft({ ...reqDraft, musts: reqDraft.musts.filter((_, j) => j !== i) })}>削除</button>
-        </div>
+        <RuleListRow key={i} label={`${m.skill}${m.depthHint ? `（${m.depthHint}）` : ""}`}
+          onDelete={() => setReqDraft({ ...reqDraft, musts: reqDraft.musts.filter((_, j) => j !== i) })} />
       ))}
       <DepthAwareSkillAdder MASTER_EFFECT_OPTIONS={MASTER_EFFECT_OPTIONS} label="必須" eligibleFilter={isMustEligibleBase}
         disabledValues={disabled} disabledCategories={disabledCats} onAdd={(item) => setReqDraft({ ...reqDraft, musts: [...reqDraft.musts, item] })} />
 
       <div className="review-panel-title" style={{ marginTop: 10 }}>重ね掛け枠（1種類のみ、あるだけ積む対象）</div>
       {reqDraft.stackable ? (
-        <div className="ocr-sync-old-row">
-          <span>{reqDraft.stackable.skill}{reqDraft.stackable.depthHint ? `（${reqDraft.stackable.depthHint}）` : ""}</span>
-          <button className="card-edit-btn danger" onClick={() => setReqDraft({ ...reqDraft, stackable: null })}>削除</button>
-        </div>
+        <RuleListRow label={`${reqDraft.stackable.skill}${reqDraft.stackable.depthHint ? `（${reqDraft.stackable.depthHint}）` : ""}`}
+          onDelete={() => setReqDraft({ ...reqDraft, stackable: null })} />
       ) : (
         <DepthAwareSkillAdder MASTER_EFFECT_OPTIONS={MASTER_EFFECT_OPTIONS} label="重ね掛け" eligibleFilter={isStackableEligibleBase}
           disabledValues={disabled} disabledCategories={disabledCats} onAdd={(item) => setReqDraft({ ...reqDraft, stackable: item })} />
@@ -4855,28 +4929,18 @@ function RuleEditorInline({
 
       <div className="review-panel-title" style={{ marginTop: 10 }}>有ったら嬉しい（上から優先されます）</div>
       {reqDraft.nice.map((n, i) => (
-        <div key={i} className="ocr-sync-old-row">
-          <span>#{i + 1} {n.skill}{n.depthHint ? `（${n.depthHint}）` : ""}</span>
-          <span>
-            {i > 0 && <button className="card-edit-btn" onClick={() => {
-              const arr = [...reqDraft.nice]; [arr[i-1], arr[i]] = [arr[i], arr[i-1]]; setReqDraft({ ...reqDraft, nice: arr });
-            }}>↑</button>}
-            {i < reqDraft.nice.length - 1 && <button className="card-edit-btn" onClick={() => {
-              const arr = [...reqDraft.nice]; [arr[i+1], arr[i]] = [arr[i], arr[i+1]]; setReqDraft({ ...reqDraft, nice: arr });
-            }}>↓</button>}
-            <button className="card-edit-btn danger" onClick={() => setReqDraft({ ...reqDraft, nice: reqDraft.nice.filter((_, j) => j !== i) })}>削除</button>
-          </span>
-        </div>
+        <RuleListRow key={i} showMove label={`#${i + 1} ${n.skill}${n.depthHint ? `（${n.depthHint}）` : ""}`}
+          onUp={i > 0 ? () => { const arr = [...reqDraft.nice]; [arr[i-1], arr[i]] = [arr[i], arr[i-1]]; setReqDraft({ ...reqDraft, nice: arr }); } : null}
+          onDown={i < reqDraft.nice.length - 1 ? () => { const arr = [...reqDraft.nice]; [arr[i+1], arr[i]] = [arr[i], arr[i+1]]; setReqDraft({ ...reqDraft, nice: arr }); } : null}
+          onDelete={() => setReqDraft({ ...reqDraft, nice: reqDraft.nice.filter((_, j) => j !== i) })} />
       ))}
       <DepthAwareSkillAdder MASTER_EFFECT_OPTIONS={MASTER_EFFECT_OPTIONS} label="有ったら嬉しい"
         disabledValues={disabled} disabledCategories={disabledCats} onAdd={(item) => setReqDraft({ ...reqDraft, nice: [...reqDraft.nice, item] })} />
 
       <div className="review-panel-title" style={{ marginTop: 10 }}>除外条件（該当するデメリットを持つ遺物を丸ごと対象外にします）</div>
       {reqDraft.exclude.map((ex, i) => (
-        <div key={i} className="ocr-sync-old-row">
-          <span>{ex.skill}{ex.depthHint ? `（${ex.depthHint}）` : ""}</span>
-          <button className="card-edit-btn danger" onClick={() => setReqDraft({ ...reqDraft, exclude: reqDraft.exclude.filter((_, j) => j !== i) })}>削除</button>
-        </div>
+        <RuleListRow key={i} label={`${ex.skill}${ex.depthHint ? `（${ex.depthHint}）` : ""}`}
+          onDelete={() => setReqDraft({ ...reqDraft, exclude: reqDraft.exclude.filter((_, j) => j !== i) })} />
       ))}
       <DepthAwareSkillAdder MASTER_EFFECT_OPTIONS={DEMERIT_OPTIONS_BUILD} label="除外"
         disabledValues={disabled} disabledCategories={disabledCats}
